@@ -1,0 +1,28 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "bot-aiths",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-04-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true
+  },
+  "routes": [
+    {
+      "pattern": "bot.aiths.cloud",
+      "custom_domain": true
+    }
+  ],
+  "vars": {
+    "PINBALL_APP_URL": "https://pinball.aiths.cloud"
+  },
+  "kv_namespaces": [
+    {
+      "binding": "BOT_KV",
+      "id": "853a69a310304dcb9fd8d0ad955138a2"
+    }
+  ],
+  "triggers": {
+    "crons": ["0 15 * * *", "15 15 * * *"]
+  }
+}
