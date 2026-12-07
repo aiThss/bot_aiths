@@ -10,6 +10,7 @@ const SEARCH_INPUT_PROMPT = '🔎 Nhập từ khóa cần tìm:';
 
 const BOT_COMMANDS = [
   { command: 'c', description: 'Tra cứu thẻ & bi: /c tên/SĐT' },
+  { command: 'xoa', description: 'Lấy bản ghi Pinball gần đây để cập nhật / xoá' },
   { command: 'baocao', description: 'Xem báo cáo ngày đã chốt hoặc chọn ngày' },
   { command: 'g', description: 'Quét liên kết: /g tenmien.com hoặc /g link tenmien.com' },
   { command: 's', description: 'Tìm kiếm web: /s từ khóa' },
@@ -23,6 +24,7 @@ const HELP_TEXT = [
   '🤖 <b>Menu chức năng</b>',
   '',
   '• <b>/c tên/SĐT</b> — tra cứu số dư thẻ & bi của khách',
+  '• <b>/xoa [tên/SĐT/ngày]</b> — lấy các bản ghi gần đây để cập nhật hoặc xoá (VD: <code>/xoa</code>, <code>/xoa 0816...</code>, <code>/xoa hôm nay</code>)',
   '• <b>/baocao</b> — xem báo cáo ngày đã chốt gần nhất',
   '  Dùng <code>/baocao hôm nay</code>, <code>/baocao hôm qua</code> hoặc <code>/baocao 04/08/2026</code> để chọn ngày',
   '• <b>/g tenmien.com</b> — quét link & tên miền (VD: <code>/g google.com</code> hoặc <code>/g link google.com</code>)',
@@ -971,6 +973,105 @@ async function runCheck(env, chatId, fromId, query) {
   }
 }
 
+function formatDepositActionSummary(item) {
+  const parts = [];
+  const cards = Number(item.cards || 0);
+  const balls = Number(item.balls || 0);
+  if (cards > 0) parts.push(`${String(item.cardAction || 'Gửi thẻ').replace(/\s*thẻ$/i, '')} ${cards} thẻ`);
+  if (balls > 0) parts.push(`${String(item.ballAction || 'Gửi bi').replace(/\s*bi$/i, '')} ${balls} bi`);
+  return parts.length > 0 ? parts.join(', ') : 'Không đổi thẻ/bi';
+}
+
+function formatPinballRecordCard(item) {
+  const actor = item.createdByName || item.createdBy?.displayName || item.actorName || 'Không rõ';
+  const totals = parsePinballTotalText(item.totalText);
+  return [
+    '📌 <b>Chi tiết bản ghi Pinball</b>',
+    '',
+    '• <b>Khách hàng:</b> ' + escapeHtml(item.fullName || 'Không rõ'),
+    '• <b>Số điện thoại:</b> ' + escapeHtml(item.phone || 'Không rõ'),
+    '• <b>Thao tác:</b> ' + escapeHtml(formatDepositActionSummary(item)),
+    formatPinballTotalLine(totals),
+    '• <b>Nhân viên:</b> ' + escapeHtml(actor) +
+      ' lúc ' + escapeHtml(formatDepositTime(item.depositTime)) +
+      ' ' + escapeHtml(formatDepositDate(item.depositDate)),
+    '• <b>ID:</b> <code>' + escapeHtml(item.id) + '</code>'
+  ].join('\n');
+}
+
+async function fetchPinballDeposits(env, queryArg) {
+  const endpoint = new URL('/api/deposits', getPinballAppUrl(env));
+  const q = String(queryArg || '').trim();
+
+  if (!q) {
+    endpoint.searchParams.set('limit', '8');
+  } else {
+    const parsedDate = getRequestedPinballReportDate(q);
+    if (parsedDate) {
+      endpoint.searchParams.set('date', parsedDate);
+      endpoint.searchParams.set('limit', '10');
+    } else if (/^[\d\s.+()-]{3,}$/.test(q)) {
+      endpoint.searchParams.set('phone', q.replace(/\D/g, ''));
+      endpoint.searchParams.set('limit', '8');
+    } else {
+      endpoint.searchParams.set('name', q);
+      endpoint.searchParams.set('limit', '8');
+    }
+  }
+
+  const res = await fetchWithTimeout(endpoint.href, {}, 15000);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.message || `HTTP ${res.status}`);
+  return Array.isArray(data?.deposits) ? data.deposits : [];
+}
+
+async function runListRecordsForAction(env, chatId, fromId, queryArg) {
+  if (!isAuthorizedPinballAdmin(env, fromId, chatId)) {
+    return sendMessage(env, chatId, '⚠️ Bạn không có quyền sử dụng chức năng này.');
+  }
+
+  const statusMsg = await sendMessage(env, chatId, '🔎 Đang tải danh sách bản ghi Pinball...');
+  try {
+    const deposits = await fetchPinballDeposits(env, queryArg);
+    await deleteMessage(env, chatId, statusMsg.message_id);
+
+    if (deposits.length === 0) {
+      return sendMessage(env, chatId, '⚠️ Không tìm thấy bản ghi nào khớp điều kiện.', { parse_mode: 'HTML' });
+    }
+
+    const title = queryArg
+      ? `📋 <b>Bản ghi Pinball cho "<code>${escapeHtml(queryArg)}</code>":</b>`
+      : '📋 <b>Các bản ghi Pinball gần đây nhất:</b>';
+
+    const lines = [title, ''];
+    const inline_keyboard = [];
+
+    deposits.forEach((item, idx) => {
+      const action = formatDepositActionSummary(item);
+      const timeStr = `${formatDepositTime(item.depositTime)} ${formatDepositDate(item.depositDate)}`;
+      lines.push(`<b>${idx + 1}. ${escapeHtml(item.fullName)}</b> (<code>${escapeHtml(item.phone)}</code>)`);
+      lines.push(`   • ${escapeHtml(action)} — ${escapeHtml(timeStr)}`);
+      inline_keyboard.push([
+        {
+          text: `${idx + 1}. ${item.fullName} (${action} • ${formatDepositTime(item.depositTime)})`.slice(0, 60),
+          callback_data: 'pb:pick:' + item.id
+        }
+      ]);
+    });
+
+    lines.push('');
+    lines.push('👇 <i>Bấm vào bản ghi bên dưới để xem chi tiết &amp; cập nhật / xoá:</i>');
+
+    return sendMessage(env, chatId, lines.join('\n').slice(0, 4000), {
+      parse_mode: 'HTML',
+      reply_markup: { inline_keyboard }
+    });
+  } catch (error) {
+    await deleteMessage(env, chatId, statusMsg.message_id);
+    return sendMessage(env, chatId, '❌ Không tải được danh sách bản ghi: ' + describePinballApiError(error));
+  }
+}
+
 // ----------------------------------------------------
 // Telegram Update Router
 // ----------------------------------------------------
@@ -989,6 +1090,27 @@ async function handleCallbackQuery(env, cb) {
   };
 
   let m;
+  if ((m = data.match(/^pb:pick:([0-9a-f]{24})$/i))) {
+    if (!(await checkAdmin())) return;
+    const recordId = m[1];
+    await answerCallbackQuery(env, cb.id, 'Đang tải bản ghi...');
+    try {
+      const endpoint = new URL('/api/deposits', getPinballAppUrl(env));
+      endpoint.searchParams.set('limit', '200');
+      const res = await fetchWithTimeout(endpoint.href, {}, 15000);
+      const payload = await res.json().catch(() => ({}));
+      const found = (payload.deposits || []).find((d) => String(d.id).toLowerCase() === recordId.toLowerCase());
+      const cardText = found
+        ? formatPinballRecordCard(found)
+        : `📌 <b>Bản ghi Pinball</b>\n\n• <b>ID:</b> <code>${escapeHtml(recordId)}</code>\n<i>(Bản ghi cũ ngoài 200 lượt gần nhất — vẫn có thể cập nhật hoặc xoá bên dưới)</i>`;
+      return sendMessage(env, chatId, cardText, {
+        parse_mode: 'HTML',
+        ...buildPinballActionKeyboard(env, recordId)
+      });
+    } catch (error) {
+      return sendMessage(env, chatId, '❌ Không tải được chi tiết bản ghi: ' + describePinballApiError(error));
+    }
+  }
   if ((m = data.match(/^pb:undo:([0-9a-f]{24}):([0-9a-f]{24})$/i))) {
     if (!(await checkAdmin())) return;
     await answerCallbackQuery(env, cb.id);
@@ -1099,6 +1221,9 @@ async function handleMessage(env, msg) {
       return sendMessage(env, chatId, CHECK_INPUT_PROMPT, {
         reply_markup: { force_reply: true, selective: true, input_field_placeholder: 'Tên hoặc số điện thoại' }
       });
+    }
+    if (rawCmd === 'xoa' || rawCmd === 'banghi' || rawCmd === 'records') {
+      return runListRecordsForAction(env, chatId, fromId, arg);
     }
     if (rawCmd === 'baocao') {
       if (!isAuthorizedPinballAdmin(env, fromId, chatId)) {
