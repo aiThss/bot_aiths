@@ -112,6 +112,123 @@ function editMessageReplyMarkup(env, chatId, messageId, replyMarkup) {
   });
 }
 
+function editMessageText(env, chatId, messageId, text, extra = {}) {
+  return telegramApi(env, 'editMessageText', {
+    chat_id: chatId,
+    message_id: messageId,
+    text,
+    ...extra
+  }).catch(() => {});
+}
+
+function constantTimeEqual(a, b) {
+  const enc = new TextEncoder();
+  const ba = enc.encode(String(a || ''));
+  const bb = enc.encode(String(b || ''));
+  if (ba.length === 0 || ba.length !== bb.length) return false;
+  let diff = 0;
+  for (let i = 0; i < ba.length; i++) {
+    diff |= ba[i] ^ bb[i];
+  }
+  return diff === 0;
+}
+
+function getPrivateAdminChatIds(env) {
+  return getAdminChatIds(env).filter((id) => /^\d+$/.test(id));
+}
+
+async function handleAdminHubNotify(request, env) {
+  const expected = String(env.INTERNAL_AUTH_SECRET || '').trim();
+  const provided = request.headers.get('x-internal-secret') || '';
+  if (!expected || !constantTimeEqual(provided, expected)) {
+    return jsonResponse({ error: 'Unauthorized' }, 401);
+  }
+
+  const payload = await request.json().catch(() => null);
+  if (!payload || typeof payload !== 'object') {
+    return jsonResponse({ error: 'Invalid payload' }, 400);
+  }
+
+  const privateAdminIds = getPrivateAdminChatIds(env);
+  if (privateAdminIds.length === 0) {
+    return jsonResponse({ error: 'No private ADMIN_CHAT_IDS configured' }, 500);
+  }
+
+  const timeStr = escapeHtml(
+    payload.timeLabel ||
+      new Date().toLocaleString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' })
+  );
+  const ip = escapeHtml(payload.ip || 'Không rõ');
+  const location = escapeHtml(payload.location || 'Không rõ');
+  const ua = escapeHtml(String(payload.userAgent || 'Không rõ').slice(0, 140));
+
+  let text = '';
+  let replyMarkup;
+
+  if (payload.type === 'challenge') {
+    const challengeId = String(payload.challengeId || '').trim();
+    const otp = escapeHtml(String(payload.otp || '').trim());
+    if (!/^[a-f0-9-]{16,64}$/i.test(challengeId) || !/^\d{6}$/.test(otp)) {
+      return jsonResponse({ error: 'Invalid challenge parameters' }, 400);
+    }
+    text = [
+      '🔐 <b>Yêu cầu đăng nhập admin.aiths.cloud</b>',
+      '',
+      `🔑 <b>Mã OTP (hiệu lực 3 phút):</b> <code>${otp}</code>`,
+      '',
+      `🌐 <b>IP:</b> <code>${ip}</code>`,
+      `📍 <b>Vị trí:</b> ${location}`,
+      `💻 <b>Thiết bị:</b> ${ua}`,
+      `🕒 <b>Thời gian:</b> ${timeStr}`,
+      '',
+      '<i>Bấm nút bên dưới để duyệt 1 chạm hoặc nhập mã 6 số trên trình duyệt.</i>'
+    ].join('\n');
+    replyMarkup = {
+      inline_keyboard: [[
+        { text: '✅ Duyệt đăng nhập', callback_data: `adm:ok:${challengeId}` },
+        { text: '❌ Từ chối', callback_data: `adm:no:${challengeId}` }
+      ]]
+    };
+  } else if (payload.type === 'alert') {
+    const method = escapeHtml(payload.method || 'Không rõ');
+    text = [
+      '🛡️ <b>Đăng nhập thành công — admin.aiths.cloud</b>',
+      '',
+      `🔓 <b>Phương thức:</b> ${method}`,
+      `🌐 <b>IP:</b> <code>${ip}</code>`,
+      `📍 <b>Vị trí:</b> ${location}`,
+      `💻 <b>Thiết bị:</b> ${ua}`,
+      `🕒 <b>Thời gian:</b> ${timeStr}`,
+      '',
+      '<i>Nếu không phải bạn, bấm nút bên dưới ngay lập tức để khóa tất cả phiên.</i>'
+    ].join('\n');
+    replyMarkup = {
+      inline_keyboard: [[
+        { text: '🚨 Đăng xuất tất cả thiết bị', callback_data: 'adm:revoke_all' }
+      ]]
+    };
+  } else {
+    return jsonResponse({ error: 'Unsupported notification type' }, 400);
+  }
+
+  const results = await Promise.allSettled(
+    privateAdminIds.map((chatId) =>
+      sendMessage(env, chatId, text, {
+        parse_mode: 'HTML',
+        reply_markup: replyMarkup
+      })
+    )
+  );
+  const failed = results.filter((r) => r.status === 'rejected');
+  if (failed.length === privateAdminIds.length) {
+    return jsonResponse(
+      { error: failed[0]?.reason?.message || 'Failed to deliver Telegram message' },
+      502
+    );
+  }
+  return jsonResponse({ ok: true, delivered: privateAdminIds.length - failed.length });
+}
+
 // ----------------------------------------------------
 // Pinball Helpers
 // ----------------------------------------------------
@@ -1090,6 +1207,90 @@ async function handleCallbackQuery(env, cb) {
   };
 
   let m;
+  if (data === 'adm:revoke_all' || (m = data.match(/^adm:(ok|no):([a-f0-9-]{16,64})$/i))) {
+    const privateAdminIds = getPrivateAdminChatIds(env);
+    const isPrivateDm = cb.message?.chat?.type === 'private';
+    const allowed =
+      isPrivateDm &&
+      privateAdminIds.includes(String(fromId || '')) &&
+      privateAdminIds.includes(String(chatId || ''));
+    if (!allowed) {
+      await answerCallbackQuery(env, cb.id, 'Chỉ chủ sở hữu trong chat riêng tư mới được xác nhận.', { show_alert: true });
+      return;
+    }
+    if (!env.ADMIN_HUB || !env.INTERNAL_AUTH_SECRET) {
+      await answerCallbackQuery(env, cb.id, 'Chưa kết nối ADMIN_HUB.', { show_alert: true });
+      return;
+    }
+
+    const action = data === 'adm:revoke_all' ? 'revoke_all' : m[1] === 'ok' ? 'approve' : 'deny';
+    const challengeId = data === 'adm:revoke_all' ? null : m[2];
+    const nowVn = new Date().toLocaleString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' });
+
+    try {
+      const res = await env.ADMIN_HUB.fetch('https://admin-hub.internal/internal/telegram/decision', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-internal-secret': env.INTERNAL_AUTH_SECRET
+        },
+        body: JSON.stringify({
+          action,
+          challengeId,
+          telegramUserId: String(fromId)
+        })
+      });
+      const resp = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg = resp.error || 'Yêu cầu đã hết hạn hoặc không hợp lệ.';
+        await answerCallbackQuery(env, cb.id, msg, { show_alert: true });
+        if (action !== 'revoke_all' && messageId) {
+          await editMessageReplyMarkup(env, chatId, messageId, { inline_keyboard: [] }).catch(() => {});
+        }
+        return;
+      }
+
+      if (action === 'approve') {
+        await answerCallbackQuery(env, cb.id, '✅ Đã duyệt đăng nhập!');
+        if (messageId) {
+          await editMessageText(
+            env,
+            chatId,
+            messageId,
+            `✅ <b>Đã duyệt đăng nhập admin.aiths.cloud</b>\n🕒 ${escapeHtml(nowVn)}`,
+            { parse_mode: 'HTML', reply_markup: { inline_keyboard: [] } }
+          );
+        }
+      } else if (action === 'deny') {
+        await answerCallbackQuery(env, cb.id, '❌ Đã từ chối đăng nhập.');
+        if (messageId) {
+          await editMessageText(
+            env,
+            chatId,
+            messageId,
+            `❌ <b>Đã từ chối yêu cầu đăng nhập admin.aiths.cloud</b>\n🕒 ${escapeHtml(nowVn)}`,
+            { parse_mode: 'HTML', reply_markup: { inline_keyboard: [] } }
+          );
+        }
+      } else {
+        const revoked = Number(resp.revoked || 0);
+        await answerCallbackQuery(env, cb.id, `🚨 Đã đăng xuất ${revoked} phiên!`, { show_alert: true });
+        if (messageId) {
+          await editMessageReplyMarkup(env, chatId, messageId, { inline_keyboard: [] }).catch(() => {});
+        }
+        await sendMessage(
+          env,
+          chatId,
+          `🚨 <b>Đã thu hồi toàn bộ phiên đăng nhập admin.aiths.cloud</b> (${revoked} phiên)\n🕒 ${escapeHtml(nowVn)}`,
+          { parse_mode: 'HTML' }
+        );
+      }
+    } catch (error) {
+      await answerCallbackQuery(env, cb.id, 'Lỗi kết nối ADMIN_HUB: ' + (error?.message || 'Unknown'), { show_alert: true });
+    }
+    return;
+  }
+
   if ((m = data.match(/^pb:pick:([0-9a-f]{24})$/i))) {
     if (!(await checkAdmin())) return;
     const recordId = m[1];
@@ -1278,6 +1479,10 @@ export default {
 
     if (request.method === 'GET' && (pathname === '/' || pathname === '/health')) {
       return jsonResponse({ status: 'ok', service: 'bot-aiths', runtime: 'cloudflare-workers' });
+    }
+
+    if (request.method === 'POST' && pathname === '/internal/admin-auth/notify') {
+      return handleAdminHubNotify(request, env);
     }
 
     if (request.method === 'POST' && pathname === '/webhook/dokploy') {
