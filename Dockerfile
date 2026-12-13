@@ -1,22 +1,17 @@
-FROM node:20-alpine
+FROM node:22-slim
 
-# Create app directory
-WORKDIR /usr/src/app
+WORKDIR /app
 
-# Install app dependencies
-COPY package*.json ./
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
 
-RUN npm ci --only=production
+COPY src ./src
+COPY server.mjs ./server.mjs
 
-# Bundle app source
-COPY . .
+RUN mkdir -p /data
+ENV NODE_ENV=production
+ENV PORT=3000
+ENV KV_DB_PATH=/data/bot-aiths-kv.sqlite
 
-# Keep the daily-report delivery marker outside the application image. In Dokploy,
-# mount /app/data as a persistent volume so a restart cannot resend or skip a report.
-VOLUME ["/app/data"]
-
-# Expose port 3000 for the Express server
 EXPOSE 3000
-
-# Start command
-CMD [ "npm", "start" ]
+CMD ["node", "server.mjs"]
