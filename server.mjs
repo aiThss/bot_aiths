@@ -54,19 +54,10 @@ function createKvAdapter(db) {
   };
 }
 
-const adminHubBase = (process.env.ADMIN_HUB_URL || "https://admin.aiths.cloud").replace(/\/+$/, "");
-
 const env = {
   ...process.env,
   PINBALL_APP_URL: process.env.PINBALL_APP_URL || "https://pinball.aiths.cloud",
   BOT_KV: createKvAdapter(sqlite),
-  ADMIN_HUB: {
-    fetch: (input, init) => {
-      const rawUrl = typeof input === "string" ? input : input.url;
-      const targetUrl = rawUrl.replace(/^https?:\/\/admin-hub\.internal/i, adminHubBase);
-      return fetch(targetUrl, init);
-    },
-  },
 };
 
 const ctx = {
